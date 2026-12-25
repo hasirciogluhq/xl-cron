@@ -43,7 +43,7 @@ from "github.com/hasirciogluhq/xl-cron" import Scheduler
 ```
 
 A field is `*` (or `?`), a number, a range `1-5`, a step `*/15` or `8-18/2`, or a list of these with commas. As in crontab, a day and a
-weekday that are both given need only one of them to fit. `@hourly`, `@daily`, `@weekly`, `@monthly` and `@yearly` work too.
+weekday that both have no `*` need only one of them to fit; when either contains `*`, as `*/2` does, both must fit. `@hourly`, `@daily`, `@weekly`, `@monthly` and `@yearly` work too.
 
 `parseCron` returns a `Result`; the error says what is wrong, such as ``hour: `24` is not between 0 and 23``.
 

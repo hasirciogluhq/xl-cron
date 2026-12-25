@@ -36,6 +36,9 @@ fn dayFields(t: *T) {
     expectEq(t, next("0 12 28 * TUE", start), moment(2026, 12, 28, 12, 0, 0))
     expectEq(t, next("0 12 28 * TUE", moment(2026, 12, 28, 12, 0, 0)), moment(2026, 12, 29, 12, 0, 0))
     expectEq(t, next("0 12 ? * TUE", start), moment(2026, 12, 29, 12, 0, 0))
+    // A step counts as `*` too: both fields must match.
+    expectEq(t, next("0 0 */2 * 1", start), moment(2027, 1, 11, 0, 0, 0))
+    expectEq(t, next("0 0 1,15 * 5", start), moment(2027, 1, 1, 0, 0, 0))
 }
 
 fn rare(t: *T) {
