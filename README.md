@@ -62,7 +62,7 @@ workdays.matches(at.unwrap())                   // true
 | `run()` | runs the jobs until `stop()` is called, from a job or another thread, or no job is left |
 | `runPending()` | runs what is due and returns when the next job is, for a program with a loop of its own |
 
-Jobs run one after another in the thread that calls `run`. A job that takes longer than its interval, or whose time passed while the
+Jobs run one after another in the thread that calls `run`; `add`, `remove` and `stop` may be called from other threads, and `add` wakes a `run` that waits. A job that takes longer than its interval, or whose time passed while the
 machine slept, runs once and not once for every time it missed. A closure reads the variables around it in place, so they must live as
 long as the scheduler. A job may remove itself, add jobs or call `runPending`; it is not run again while it runs.
 

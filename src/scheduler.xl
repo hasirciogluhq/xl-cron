@@ -1,5 +1,5 @@
 // Running functions at the times of cron expressions.
-from "std" import Option, Result, String, Vec, allocate, free, sysClockSeconds
+from "std" import Mutex, Option, Result, String, Vec, allocate, free, mutexLock, mutexUnlock, sysClockSeconds
 from "std/sys/poll" import Poller
 from "cron" import Cron, Zone, parseCron, utc
 
@@ -19,13 +19,15 @@ fn callHeld<F>(held: *void) {
     (*f)()
 }
 
-/// Jobs run one after another in the thread that calls `run` or `runPending`. A job that is still running when it is due again, or
-/// whose time passed while the machine slept, runs once and not once for every time it missed.
+/// Jobs run one after another in the thread that calls `run` or `runPending`, which is one thread at a time. A job that is still running
+/// when it is due again, or whose time passed while the machine slept, runs once and not once for every time it missed. `add`, `remove`
+/// and `stop` may be called from other threads, and from a job.
 export class Scheduler {
     zone: Zone              // of the expressions; UTC to begin with. Set it before adding jobs
     now: fn() -> i64        // the clock, in Unix seconds; a test can put its own here
-    jobs: Vec<Job>
-    lastId: u64
+    lock: Mutex             // held to read or change `jobs` and `lastId`, never while a job runs
+    jobs: Vec<Job>          // guarded by `lock`
+    lastId: u64             // guarded by `lock`
     poller: Poller
     stopped: u32
     depth: i32              // how many `runPending` calls are running; the list does not shrink meanwhile
@@ -33,6 +35,7 @@ export class Scheduler {
     fn init(self) {
         self.zone = utc
         self.now = sysClockSeconds
+        self.lock = Mutex { state: 0 }
         self.jobs = Vec<Job>()
         self.lastId = 0
         self.poller = Poller()
@@ -48,25 +51,32 @@ export class Scheduler {
     /// is wrong with the expression.
     fn add<F>(self, expression: str, f: F) -> Result<u64, String> {
         local cron = parseCron(expression)?
-        self.lastId++
         local held = allocate(sizeOf(F) > 0 ? sizeOf(F) : 1, alignOf(F))
         __builtin_write(held as *F, f)
         local call = callHeld<F>
         local next = cron.next(self.now(), self.zone).unwrapOr(-1)
-        self.jobs.push(Job { id: self.lastId, cron: cron, next: next, held: held, call: call })
-        return Result.Ok(self.lastId)
+        mutexLock(&self.lock)
+        self.lastId++
+        local id = self.lastId
+        self.jobs.push(Job { id: id, cron: cron, next: next, held: held, call: call })
+        mutexUnlock(&self.lock)
+        self.poller.notify()            // a `run` that waits for a later job wakes up and sees this one
+        return Result.Ok(id)
     }
 
-    /// Takes a job out and says whether it was there.
+    /// Takes a job out and says whether it was there. A job that is due at this moment may still run once.
     fn remove(self, id: u64) -> bool {
         if id == 0 { return false }
+        local found = false
+        mutexLock(&self.lock)
         for job in self.jobs {
-            if job.id == id {
+            if job.id == id && !found {
                 job.id = 0
-                return true
+                found = true
             }
         }
-        return false
+        mutexUnlock(&self.lock)
+        return found
     }
 
     /// Runs the jobs that are due and returns when the next one is, in Unix seconds, for a program with a loop of its own. `None` when
@@ -75,17 +85,27 @@ export class Scheduler {
         if self.depth == 0 { self.sweep() }
         self.depth++
         local now = self.now()
-        for i in 0..self.jobs.length() {
-            local job = *self.jobs.get(i)                       // a copy: a job that adds another may move the list
-            if job.id == 0 || job.next < 0 || job.next > now { continue }
-            // Not due while it runs, so that a `runPending` inside the job does not run it again.
-            self.jobs.get(i).next = RUNNING
+        mutexLock(&self.lock)
+        local n = self.jobs.length()
+        mutexUnlock(&self.lock)
+        for i in 0..n {
+            mutexLock(&self.lock)
+            local job = *self.jobs.get(i)                       // a copy: the list is not touched while the job runs
+            local due = job.id != 0 && job.next >= 0 && job.next <= now
+            if due { self.jobs.get(i).next = RUNNING }          // not due while it runs, so a `runPending` inside does not run it again
+            mutexUnlock(&self.lock)
+            if !due { continue }
             job.call(job.held)
-            self.jobs.get(i).next = job.cron.next(self.now(), self.zone).unwrapOr(-1)
+            local after = job.cron.next(self.now(), self.zone).unwrapOr(-1)
+            mutexLock(&self.lock)
+            self.jobs.get(i).next = after
+            mutexUnlock(&self.lock)
         }
         self.depth--
         local soonest: i64 = -1
+        mutexLock(&self.lock)
         for job in self.jobs { if job.id != 0 && job.next >= 0 && (soonest < 0 || job.next < soonest) { soonest = job.next } }
+        mutexUnlock(&self.lock)
         return soonest >= 0 ? Option.Some(soonest) : Option.None
     }
 
@@ -109,10 +129,12 @@ export class Scheduler {
         self.poller.notify()
     }
 
-    /// Frees the jobs that were removed.
+    /// Frees the jobs that were removed. Only `runPending` calls it, and never while a job runs.
     fn sweep(self) {
+        mutexLock(&self.lock)
         local kept = Vec<Job>()
         for job in self.jobs { if job.id != 0 { kept.push(*job) } else { free(job.held) } }
         self.jobs = kept
+        mutexUnlock(&self.lock)
     }
 }

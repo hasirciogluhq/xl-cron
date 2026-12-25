@@ -1,6 +1,7 @@
 // Unit tests: the format, the next time, time zones and the scheduler.
-from "std" import DateTime, Result, String, Xoshiro256, format, unixSeconds, sysClockSeconds
+from "std" import DateTime, Result, String, Vec, Xoshiro256, format, unixSeconds, sysClockSeconds, threadStart, threadJoin
 from "std" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse
+from "std/sys/poll" import Poller
 from "../src/index" import Cron, Scheduler, parseCron, utc
 
 fn moment(year: i64, month: i32, day: i32, hour: i32, minute: i32, second: i32) -> i64 {
@@ -204,9 +205,81 @@ fn runsPendingInside(t: *T) {
     expectEq(t, calls, 1)
 }
 
+/// Waits `ms` milliseconds on the calling thread.
+fn pause(ms: i32) {
+    local p = Poller()
+    local woken = Vec<usize>()
+    p.wait(&woken, ms)
+}
+
+global fired: i32 = 0
+
+fn addLater(arg: *void) {
+    local s = arg as *Scheduler
+    pause(200)
+    s.add("* * * * * *", move || {
+        fired++
+        s.stop()
+    })
+}
+
+/// `add` from another thread must wake a `run` that waits for a job a year away.
+fn addWakesRun(t: *T) {
+    fired = 0
+    local s = Scheduler()
+    s.add("0 0 1 1 *", || { }).unwrap()
+    local start = sysClockSeconds()
+    local worker = threadStart(addLater, &s as *void)
+    s.run()
+    threadJoin(worker)
+    expectEq(t, fired, 1)
+    expectTrue(t, sysClockSeconds() - start <= 5)
+}
+
+fn stopLater(arg: *void) {
+    local s = arg as *Scheduler
+    pause(100)
+    s.stop()
+}
+
+fn stopFromThread(t: *T) {
+    local s = Scheduler()
+    s.add("0 0 1 1 *", || { }).unwrap()
+    local start = sysClockSeconds()
+    local worker = threadStart(stopLater, &s as *void)
+    s.run()
+    threadJoin(worker)
+    expectTrue(t, sysClockSeconds() - start <= 5)
+}
+
+fn churnFrom(arg: *void) {
+    local s = arg as *Scheduler
+    for i in 0..300 {
+        local id = s.add("* * * * * *", || { fired++ }).unwrap()
+        if i % 2 == 0 { s.remove(id) }
+    }
+}
+
+/// Jobs added and removed from another thread while `runPending` works on the list.
+fn churn(t: *T) {
+    fired = 0
+    clock = 0
+    local s = Scheduler()
+    s.now = testClock
+    local worker = threadStart(churnFrom, &s as *void)
+    for i in 0..300 { s.runPending() }
+    threadJoin(worker)
+    clock = 10
+    s.runPending()
+    expectEq(t, fired, 150)
+}
+
 @entry fn main() -> i32 {
     local s = Suite { }
     suiteInit(&s)
+    test(&s, "add wakes a waiting run", addWakesRun)
+    test(&s, "stop from another thread", stopFromThread)
+    test(&s, "add and remove from another thread", churn)
     test(&s, "removing itself while it runs", removesItself)
     test(&s, "running pending jobs inside a job", runsPendingInside)
     test(&s, "fields", fields)
