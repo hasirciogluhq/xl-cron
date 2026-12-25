@@ -22,7 +22,7 @@ export struct Cron {
     months: u64
     weekdays: u64           // 0 is Sunday
     lastDay: bool           // `L`: the last day of the month
-    anyDay: bool            // the field is `*`, so only the other one of the two day fields counts
+    anyDay: bool            // the field contains `*` or is `?`, so both day fields must fit
     anyWeekday: bool
 }
 
@@ -46,7 +46,8 @@ export fn parseCron(text: str) -> Result<Cron, String> {
     return Result.Ok(cron)
 }
 
-fn isAny(field: *String) -> bool { return field.equals("*") || field.equals("?") }
+/// crontab(5): a day field that contains `*` is not restricted, so both day fields must fit. `?` counts the same.
+fn isAny(field: *String) -> bool { return field.contains("*") || field.equals("?") }
 
 fn expand(text: str) -> str {
     local name = String(text).trim()

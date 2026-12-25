@@ -1,6 +1,7 @@
 // Unit tests: the format, the next time, time zones and the scheduler.
-from "std" import DateTime, Result, String, Xoshiro256, format, unixSeconds, sysClockSeconds
+from "std" import DateTime, Result, String, Vec, Xoshiro256, format, unixSeconds, sysClockSeconds, threadStart, threadJoin
 from "std" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse
+from "std/sys/poll" import Poller
 from "../src/index" import Cron, Scheduler, parseCron, utc
 
 fn moment(year: i64, month: i32, day: i32, hour: i32, minute: i32, second: i32) -> i64 {
@@ -36,6 +37,9 @@ fn dayFields(t: *T) {
     expectEq(t, next("0 12 28 * TUE", start), moment(2026, 12, 28, 12, 0, 0))
     expectEq(t, next("0 12 28 * TUE", moment(2026, 12, 28, 12, 0, 0)), moment(2026, 12, 29, 12, 0, 0))
     expectEq(t, next("0 12 ? * TUE", start), moment(2026, 12, 29, 12, 0, 0))
+    // A step counts as `*` too: both fields must match.
+    expectEq(t, next("0 0 */2 * 1", start), moment(2027, 1, 11, 0, 0, 0))
+    expectEq(t, next("0 0 1,15 * 5", start), moment(2027, 1, 1, 0, 0, 0))
 }
 
 fn rare(t: *T) {
@@ -169,9 +173,168 @@ fn running(t: *T) {
     expectEq(t, count, 1)
 }
 
+/// A job that removes itself and then runs what is due, while it runs.
+fn removesItself(t: *T) {
+    clock = 0
+    local s = Scheduler()
+    s.now = testClock
+    local count = 0
+    local own: u64 = 0
+    own = s.add("* * * * *", || {
+        s.remove(own)
+        s.runPending()
+        count++
+    }).unwrap()
+    clock = 60
+    s.runPending()
+    expectEq(t, count, 1)
+}
+
+/// A job that runs what is due while it is itself due: it must not run again inside itself.
+fn runsPendingInside(t: *T) {
+    clock = 0
+    local s = Scheduler()
+    s.now = testClock
+    local calls = 0
+    s.add("* * * * *", || {
+        calls++
+        if calls == 1 { s.runPending() }
+    })
+    clock = 60
+    s.runPending()
+    expectEq(t, calls, 1)
+}
+
+/// Waits `ms` milliseconds on the calling thread.
+fn pause(ms: i32) {
+    local p = Poller()
+    local woken = Vec<usize>()
+    p.wait(&woken, ms)
+}
+
+global fired: i32 = 0
+
+fn addLater(arg: *void) {
+    local s = arg as *Scheduler
+    pause(200)
+    s.add("* * * * * *", move || {
+        fired++
+        s.stop()
+    })
+}
+
+/// `add` from another thread must wake a `run` that waits for a job a year away.
+fn addWakesRun(t: *T) {
+    fired = 0
+    local s = Scheduler()
+    s.add("0 0 1 1 *", || { }).unwrap()
+    local start = sysClockSeconds()
+    local worker = threadStart(addLater, &s as *void)
+    s.run()
+    threadJoin(worker)
+    expectEq(t, fired, 1)
+    expectTrue(t, sysClockSeconds() - start <= 5)
+}
+
+fn stopLater(arg: *void) {
+    local s = arg as *Scheduler
+    pause(100)
+    s.stop()
+}
+
+fn stopFromThread(t: *T) {
+    local s = Scheduler()
+    s.add("0 0 1 1 *", || { }).unwrap()
+    local start = sysClockSeconds()
+    local worker = threadStart(stopLater, &s as *void)
+    s.run()
+    threadJoin(worker)
+    expectTrue(t, sysClockSeconds() - start <= 5)
+}
+
+fn churnFrom(arg: *void) {
+    local s = arg as *Scheduler
+    for i in 0..300 {
+        local id = s.add("* * * * * *", || { fired++ }).unwrap()
+        if i % 2 == 0 { s.remove(id) }
+    }
+}
+
+/// Jobs added and removed from another thread while `runPending` works on the list.
+fn churn(t: *T) {
+    fired = 0
+    clock = 0
+    local s = Scheduler()
+    s.now = testClock
+    local worker = threadStart(churnFrom, &s as *void)
+    for i in 0..300 { s.runPending() }
+    threadJoin(worker)
+    clock = 10
+    s.runPending()
+    expectEq(t, fired, 150)
+}
+
+/// A paused job keeps `run` going; a job that never runs does not.
+fn pausedOnly(t: *T) {
+    clock = 0
+    local s = Scheduler()
+    s.now = testClock
+    local id = s.add("* * * * *", || { }).unwrap()
+    s.pause(id)
+    expectTrue(t, s.runPending().isSome())
+    s.resume(id)
+    s.remove(id)
+    expectTrue(t, s.runPending().isNone())
+    s.add("0 0 30 2 *", || { })
+    expectTrue(t, s.runPending().isNone())
+}
+
+/// `@every`, the limit of runs, pausing and the next time of a job.
+fn features(t: *T) {
+    clock = moment(2026, 12, 25, 10, 0, 0)
+    local s = Scheduler()
+    s.now = testClock
+    local every = 0
+    local once = 0
+    local paused = 0
+    expectTrue(t, s.add("@every 5m", || { every++ }).isOk())
+    expectTrue(t, s.add("@every 0m", || { }).isErr())
+    expectTrue(t, s.add("@every 5 minutes", || { }).isErr())
+    local onceId = s.addTimes("*/10 * * * *", 1, || { once++ }).unwrap()
+    expectTrue(t, s.addTimes("* * * * *", 0, || { }).isErr())
+    local pausedId = s.add("* * * * *", || { paused++ }).unwrap()
+    expectEq(t, s.nextRun(onceId).unwrap(), clock + 600)
+    expectTrue(t, s.pause(pausedId))
+    expectTrue(t, s.nextRun(pausedId).isNone())
+    expectFalse(t, s.pause(0))
+    clock += 300
+    s.runPending()
+    expectEq(t, every, 1)
+    expectEq(t, paused, 0)
+    expectEq(t, once, 0)
+    expectTrue(t, s.resume(pausedId))
+    clock += 600
+    s.runPending()
+    expectEq(t, every, 2)
+    expectEq(t, once, 1)
+    expectEq(t, paused, 1)
+    expectTrue(t, s.nextRun(onceId).isNone())
+    clock += 3600
+    s.runPending()
+    expectEq(t, once, 1)
+    expectEq(t, every, 3)
+}
+
 @entry fn main() -> i32 {
     local s = Suite { }
     suiteInit(&s)
+    test(&s, "every, a limit of runs, pausing", features)
+    test(&s, "a paused job keeps run going", pausedOnly)
+    test(&s, "add wakes a waiting run", addWakesRun)
+    test(&s, "stop from another thread", stopFromThread)
+    test(&s, "add and remove from another thread", churn)
+    test(&s, "removing itself while it runs", removesItself)
+    test(&s, "running pending jobs inside a job", runsPendingInside)
     test(&s, "fields", fields)
     test(&s, "day and weekday", dayFields)
     test(&s, "rare and impossible dates", rare)
