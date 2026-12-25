@@ -12,6 +12,8 @@ struct Job {
     call: fn(*void)
 }
 
+const RUNNING: i64 = 9223372036854775807      // `next` of a job while it runs
+
 fn callHeld<F>(held: *void) {
     local f = held as *F
     (*f)()
@@ -26,6 +28,7 @@ export class Scheduler {
     lastId: u64
     poller: Poller
     stopped: u32
+    depth: i32              // how many `runPending` calls are running; the list does not shrink meanwhile
 
     fn init(self) {
         self.zone = utc
@@ -34,6 +37,7 @@ export class Scheduler {
         self.lastId = 0
         self.poller = Poller()
         self.stopped = 0
+        self.depth = 0
     }
 
     fn drop(self) {
@@ -68,14 +72,18 @@ export class Scheduler {
     /// Runs the jobs that are due and returns when the next one is, in Unix seconds, for a program with a loop of its own. `None` when
     /// no job is left.
     fn runPending(self) -> Option<i64> {
-        self.sweep()
+        if self.depth == 0 { self.sweep() }
+        self.depth++
         local now = self.now()
         for i in 0..self.jobs.length() {
             local job = *self.jobs.get(i)                       // a copy: a job that adds another may move the list
             if job.id == 0 || job.next < 0 || job.next > now { continue }
+            // Not due while it runs, so that a `runPending` inside the job does not run it again.
+            self.jobs.get(i).next = RUNNING
             job.call(job.held)
             self.jobs.get(i).next = job.cron.next(self.now(), self.zone).unwrapOr(-1)
         }
+        self.depth--
         local soonest: i64 = -1
         for job in self.jobs { if job.id != 0 && job.next >= 0 && (soonest < 0 || job.next < soonest) { soonest = job.next } }
         return soonest >= 0 ? Option.Some(soonest) : Option.None

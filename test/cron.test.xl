@@ -169,9 +169,43 @@ fn running(t: *T) {
     expectEq(t, count, 1)
 }
 
+/// A job that removes itself and then runs what is due, while it runs.
+fn removesItself(t: *T) {
+    clock = 0
+    local s = Scheduler()
+    s.now = testClock
+    local count = 0
+    local own: u64 = 0
+    own = s.add("* * * * *", || {
+        s.remove(own)
+        s.runPending()
+        count++
+    }).unwrap()
+    clock = 60
+    s.runPending()
+    expectEq(t, count, 1)
+}
+
+/// A job that runs what is due while it is itself due: it must not run again inside itself.
+fn runsPendingInside(t: *T) {
+    clock = 0
+    local s = Scheduler()
+    s.now = testClock
+    local calls = 0
+    s.add("* * * * *", || {
+        calls++
+        if calls == 1 { s.runPending() }
+    })
+    clock = 60
+    s.runPending()
+    expectEq(t, calls, 1)
+}
+
 @entry fn main() -> i32 {
     local s = Suite { }
     suiteInit(&s)
+    test(&s, "removing itself while it runs", removesItself)
+    test(&s, "running pending jobs inside a job", runsPendingInside)
     test(&s, "fields", fields)
     test(&s, "day and weekday", dayFields)
     test(&s, "rare and impossible dates", rare)

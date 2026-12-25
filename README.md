@@ -64,7 +64,7 @@ workdays.matches(at.unwrap())                   // true
 
 Jobs run one after another in the thread that calls `run`. A job that takes longer than its interval, or whose time passed while the
 machine slept, runs once and not once for every time it missed. A closure reads the variables around it in place, so they must live as
-long as the scheduler.
+long as the scheduler. A job may remove itself, add jobs or call `runPending`; it is not run again while it runs.
 
 ### Time zones
 
