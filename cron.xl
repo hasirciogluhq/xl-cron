@@ -1,0 +1,154 @@
+// A cron expression and the times it stands for.
+//
+// The format is that of crontab(5) (https://man7.org/linux/man-pages/man5/crontab.5.html) with an optional field for seconds in front.
+from "std" import DateTime, Option, Result, String, civilFromDays, daysFromCivil, daysInMonth, format, fromUnixSeconds
+from "field" import DAY, HOUR, MINUTE, MONTH, SECOND, WEEKDAY, parseField
+
+/// How many seconds local time is ahead of UTC at a moment, given in Unix seconds.
+export type Zone = fn(i64) -> i64
+
+export fn utc(at: i64) -> i64 { return 0 }
+
+const DAY_SECONDS: i64 = 86400
+const FARTHEST_DAYS: i64 = 366 * 9         // February 29 can be 8 years away
+const EVERY_HOUR: u64 = 0xFFFFFF
+
+/// Each field is a set: bit `n` stands for the number `n`.
+export struct Cron {
+    seconds: u64
+    minutes: u64
+    hours: u64
+    days: u64
+    months: u64
+    weekdays: u64           // 0 is Sunday
+    lastDay: bool           // `L`: the last day of the month
+    anyDay: bool            // the field is `*`, so only the other one of the two day fields counts
+    anyWeekday: bool
+}
+
+/// Reads `minute hour day month weekday`, the same with a field for seconds in front, or a name such as `@daily`.
+export fn parseCron(text: str) -> Result<Cron, String> {
+    local fields = String(expand(text)).splitAsciiWhitespace()
+    local count = fields.length()
+    if count != 5 && count != 6 { return Result.Err(format("expected 5 or 6 fields, found {}", count)) }
+    if count == 5 { fields.insert(0, String("0")) }
+    local cron = Cron { }
+    cron.seconds = parseField(fields.get(0), SECOND)?
+    cron.minutes = parseField(fields.get(1), MINUTE)?
+    cron.hours = parseField(fields.get(2), HOUR)?
+    cron.lastDay = fields.get(3).equalsIgnoreCase("L")
+    if !cron.lastDay { cron.days = parseField(fields.get(3), DAY)? }
+    cron.months = parseField(fields.get(4), MONTH)?
+    cron.weekdays = parseField(fields.get(5), WEEKDAY)?
+    if (cron.weekdays & 0x80) != 0 { cron.weekdays = (cron.weekdays & 0x7F) | 1 }
+    cron.anyDay = isAny(fields.get(3))
+    cron.anyWeekday = isAny(fields.get(5))
+    return Result.Ok(cron)
+}
+
+fn isAny(field: *String) -> bool { return field.equals("*") || field.equals("?") }
+
+fn expand(text: str) -> str {
+    local name = String(text).trim()
+    if name.equals("@yearly") || name.equals("@annually") { return "0 0 1 1 *" }
+    if name.equals("@monthly") { return "0 0 1 * *" }
+    if name.equals("@weekly") { return "0 0 * * 0" }
+    if name.equals("@daily") || name.equals("@midnight") { return "0 0 * * *" }
+    if name.equals("@hourly") { return "0 * * * *" }
+    return text
+}
+
+fn has(set: u64, n: i64) -> bool { return ((set >> (n as u64)) & 1) != 0 }
+
+impl Cron {
+    /// Whether the expression stands for the second `at`, in Unix seconds.
+    fn matches(self: *Cron, at: i64) -> bool { return self.matches(at, utc) }
+
+    fn matches(self: *Cron, at: i64, zone: Zone) -> bool {
+        return self.matchesLocal(at + zone(at))
+    }
+
+    /// The first time after `after`, both in Unix seconds, or `None` when there is none, as for February 30.
+    fn next(self: *Cron, after: i64) -> Option<i64> { return self.next(after, utc) }
+
+    /// With the fields read as local time. When the clocks go forward, a time that is left out counts as many minutes later as were
+    /// left out. When they go back, a time that comes twice counts once, but an expression for every hour goes on as usual.
+    fn next(self: *Cron, after: i64, zone: Zone) -> Option<i64> {
+        local offset = zone(after)
+        local at = self.nextLocal(after + offset)
+        if at.isNone() { return Option.None }
+        if self.hours == EVERY_HOUR && self.matches(at.unwrapOr(0) - offset, zone) { return Option.Some(at.unwrapOr(0) - offset) }
+        while at.isSome() {
+            local clock = at.unwrapOr(0)
+            // The offsets on both sides of a change, if there is one near.
+            local before = clock - zone(clock - DAY_SECONDS)
+            local behind = clock - zone(clock + DAY_SECONDS)
+            local found = before + zone(before) != clock && behind + zone(behind) == clock ? behind : before
+            if found > after { return Option.Some(found) }
+            at = self.nextLocal(clock)
+        }
+        return Option.None
+    }
+
+    fn matchesLocal(self: *Cron, clock: i64) -> bool {
+        local d = fromUnixSeconds(clock)
+        return self.matchesDay(d, floorDays(clock)) && has(self.hours, d.hour as i64) && has(self.minutes, d.minute as i64) &&
+            has(self.seconds, d.second as i64)
+    }
+
+    /// `day` counts from 1970-01-01, a Thursday.
+    fn matchesDay(self: *Cron, d: DateTime, day: i64) -> bool {
+        if !has(self.months, d.month as i64) { return false }
+        local byDay = self.lastDay ? d.day == daysInMonth(d.year, d.month) : has(self.days, d.day as i64)
+        local byWeekday = has(self.weekdays, ((day + 4) % 7 + 7) % 7)
+        // crontab(5): when both fields are given, one of them is enough.
+        if self.anyDay || self.anyWeekday { return byDay && byWeekday }
+        return byDay || byWeekday
+    }
+
+    /// `next` on a clock without a zone.
+    fn nextLocal(self: *Cron, after: i64) -> Option<i64> {
+        local start = after + 1
+        local day = floorDays(start)
+        local time = start - day * DAY_SECONDS
+        local end = day + FARTHEST_DAYS
+        while day <= end {
+            local d = civilFromDays(day)
+            if !has(self.months, d.month as i64) {
+                day = d.month == 12 ? daysFromCivil(d.year + 1, 1, 1) : daysFromCivil(d.year, d.month + 1, 1)
+                time = 0
+                continue
+            }
+            if self.matchesDay(d, day) {
+                local found = self.timeFrom(time)
+                if found >= 0 { return Option.Some(day * DAY_SECONDS + found) }
+            }
+            day++
+            time = 0
+        }
+        return Option.None
+    }
+
+    /// The first second of a day at or after `time` that fits, or -1.
+    fn timeFrom(self: *Cron, time: i64) -> i64 {
+        local minuteFrom = time / 60 % 60
+        local secondFrom = time % 60
+        for hour in time / 3600..24 {
+            if has(self.hours, hour) {
+                for minute in minuteFrom..60 {
+                    if has(self.minutes, minute) {
+                        for second in secondFrom..60 { if has(self.seconds, second) { return hour * 3600 + minute * 60 + second } }
+                    }
+                    secondFrom = 0
+                }
+            }
+            minuteFrom = 0
+            secondFrom = 0
+        }
+        return -1
+    }
+}
+
+fn floorDays(t: i64) -> i64 {
+    return t >= 0 ? t / DAY_SECONDS : -((DAY_SECONDS - 1 - t) / DAY_SECONDS)
+}

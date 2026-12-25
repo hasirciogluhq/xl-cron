@@ -1,0 +1,32 @@
+// The examples of README.md; test/demo.out holds what this prints.
+from "std" import fromUnixSeconds, println
+from "../index" import parseCron, Scheduler
+
+fn show(at: i64) {
+    local d = fromUnixSeconds(at)
+    println("{}-{:02}-{:02} {:02}:{:02}:{:02}", d.year, d.month, d.day, d.hour, d.minute, d.second)
+}
+
+fn istanbul(at: i64) -> i64 { return 3 * 3600 }
+
+@entry fn main() -> i32 {
+    local start: i64 = 1798156800               // 2026-12-25 00:00:00 UTC
+    local workdays = parseCron("30 9 * * MON-FRI").unwrap()
+    local at = start
+    for i in 0..3 {
+        at = workdays.next(at).unwrap()
+        show(at)
+    }
+    show(workdays.next(start, istanbul).unwrap())
+    println("{}", &parseCron("0 24 * * *").unwrapErr())
+
+    local scheduler = Scheduler()
+    local count = 0
+    scheduler.add("* * * * * *", || {           // every second
+        count++
+        println("tick {}", count)
+        if count == 2 { scheduler.stop() }
+    })
+    scheduler.run()
+    return 0
+}
