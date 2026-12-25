@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/hasirciogluhq/xl-cron/compare/v0.1.1...v0.2.0) (2026-12-25)
+
+
+### Features
+
+* [@every](https://github.com/every), addTimes, pause, resume, nextRun and scheduler fixes ([#5](https://github.com/hasirciogluhq/xl-cron/issues/5)) ([a9ffeed](https://github.com/hasirciogluhq/xl-cron/commit/a9ffeeddeca67a2eab294e974d66eada266ea418))
+
 ## [0.1.1](https://github.com/hasirciogluhq/xl-cron/compare/v0.1.0...v0.1.1) (2026-12-25)
 
 
