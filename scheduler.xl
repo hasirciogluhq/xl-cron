@@ -1,0 +1,110 @@
+// Running functions at the times of cron expressions.
+from "std" import Option, Result, String, Vec, allocate, free, sysClockSeconds
+from "std/sys/poll" import Poller
+from "cron" import Cron, Zone, parseCron, utc
+
+/// A job, the type of its closure erased.
+struct Job {
+    id: u64                 // 0 once it is removed
+    cron: Cron
+    next: i64               // Unix seconds; -1 when it never runs again
+    held: *void             // the closure, on the heap
+    call: fn(*void)
+}
+
+fn callHeld<F>(held: *void) {
+    local f = held as *F
+    (*f)()
+}
+
+/// Jobs run one after another in the thread that calls `run` or `runPending`. A job that is still running when it is due again, or
+/// whose time passed while the machine slept, runs once and not once for every time it missed.
+export class Scheduler {
+    zone: Zone              // of the expressions; UTC to begin with. Set it before adding jobs
+    now: fn() -> i64        // the clock, in Unix seconds; a test can put its own here
+    jobs: Vec<Job>
+    lastId: u64
+    poller: Poller
+    stopped: u32
+
+    fn init(self) {
+        self.zone = utc
+        self.now = sysClockSeconds
+        self.jobs = Vec<Job>()
+        self.lastId = 0
+        self.poller = Poller()
+        self.stopped = 0
+    }
+
+    fn drop(self) {
+        for job in self.jobs { free(job.held) }
+    }
+
+    /// Runs `f`, a function or closure without parameters, at the times of `expression`. The id is for `remove`; the error says what
+    /// is wrong with the expression.
+    fn add<F>(self, expression: str, f: F) -> Result<u64, String> {
+        local cron = parseCron(expression)?
+        self.lastId++
+        local held = allocate(sizeOf(F) > 0 ? sizeOf(F) : 1, alignOf(F))
+        __builtin_write(held as *F, f)
+        local call = callHeld<F>
+        local next = cron.next(self.now(), self.zone).unwrapOr(-1)
+        self.jobs.push(Job { id: self.lastId, cron: cron, next: next, held: held, call: call })
+        return Result.Ok(self.lastId)
+    }
+
+    /// Takes a job out and says whether it was there.
+    fn remove(self, id: u64) -> bool {
+        if id == 0 { return false }
+        for job in self.jobs {
+            if job.id == id {
+                job.id = 0
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Runs the jobs that are due and returns when the next one is, in Unix seconds, for a program with a loop of its own. `None` when
+    /// no job is left.
+    fn runPending(self) -> Option<i64> {
+        self.sweep()
+        local now = self.now()
+        for i in 0..self.jobs.length() {
+            local job = *self.jobs.get(i)                       // a copy: a job that adds another may move the list
+            if job.id == 0 || job.next < 0 || job.next > now { continue }
+            job.call(job.held)
+            self.jobs.get(i).next = job.cron.next(self.now(), self.zone).unwrapOr(-1)
+        }
+        local soonest: i64 = -1
+        for job in self.jobs { if job.id != 0 && job.next >= 0 && (soonest < 0 || job.next < soonest) { soonest = job.next } }
+        return soonest >= 0 ? Option.Some(soonest) : Option.None
+    }
+
+    /// Runs the jobs at their times until `stop` is called or no job is left.
+    fn run(self) {
+        local ready = Vec<usize>()
+        while __builtin_atomicLoad(&self.stopped, MemoryOrder.acquire) == 0 {
+            local next = self.runPending()
+            if next.isNone() { break }
+            local left = next.unwrapOr(0) - self.now()
+            if left <= 0 { continue }
+            // Not longer than a minute, for when the clock is set; in the last second in small steps, as the clock counts seconds.
+            self.poller.wait(&ready, left > 60 ? 60000 : (left > 1 ? (left - 1) as i32 * 1000 : 20))
+        }
+        __builtin_atomicStore(&self.stopped, 0, MemoryOrder.release)
+    }
+
+    /// Ends `run` after the job that is running. A job may call it, and so may another thread.
+    fn stop(self) {
+        __builtin_atomicStore(&self.stopped, 1, MemoryOrder.release)
+        self.poller.notify()
+    }
+
+    /// Frees the jobs that were removed.
+    fn sweep(self) {
+        local kept = Vec<Job>()
+        for job in self.jobs { if job.id != 0 { kept.push(*job) } else { free(job.held) } }
+        self.jobs = kept
+    }
+}

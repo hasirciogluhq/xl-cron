@@ -1,0 +1,63 @@
+// One field of a cron expression, such as `1-5` or `*/15`, as a set of numbers.
+from "std" import Result, String, format
+from "std/str/num" import toI64
+
+/// What a field may hold. `names` are three letters each, the first one for `namesFrom`.
+export struct FieldRule {
+    title: str
+    lo: i64
+    hi: i64
+    names: str
+    namesFrom: i64
+}
+
+export const SECOND: FieldRule = FieldRule { title: "second", lo: 0, hi: 59, names: "", namesFrom: 0 }
+export const MINUTE: FieldRule = FieldRule { title: "minute", lo: 0, hi: 59, names: "", namesFrom: 0 }
+export const HOUR: FieldRule = FieldRule { title: "hour", lo: 0, hi: 23, names: "", namesFrom: 0 }
+export const DAY: FieldRule = FieldRule { title: "day", lo: 1, hi: 31, names: "", namesFrom: 0 }
+export const MONTH: FieldRule = FieldRule { title: "month", lo: 1, hi: 12, names: "JANFEBMARAPRMAYJUNJULAUGSEPOCTNOVDEC", namesFrom: 1 }
+export const WEEKDAY: FieldRule = FieldRule { title: "weekday", lo: 0, hi: 7, names: "SUNMONTUEWEDTHUFRISAT", namesFrom: 0 }    // 7 is Sunday too
+
+/// Bit `n` of the result stands for the number `n`.
+export fn parseField(text: *String, rule: FieldRule) -> Result<u64, String> {
+    local set: u64 = 0
+    for item in text.split(",") {
+        local parts = item.split("/")
+        if parts.length() > 2 { return wrong(rule, item, "has more than one step") }
+        local step: i64 = 1
+        if parts.length() == 2 && (!toI64(parts.get(1), &step) || step < 1) { return wrong(rule, item, "has a step that is not a number from 1") }
+
+        local lo = rule.lo
+        local hi = rule.hi
+        local span = parts.get(0)
+        if !span.equals("*") && !span.equals("?") {
+            local ends = span.split("-")
+            if ends.length() > 2 { return wrong(rule, item, "is not a range") }
+            lo = number(ends.get(0), rule)
+            // `5/10` goes on from 5 to the end.
+            if ends.length() == 2 { hi = number(ends.get(1), rule) } else if parts.length() == 1 { hi = lo }
+            if lo < rule.lo || hi < rule.lo || lo > rule.hi || hi > rule.hi {
+                return Result.Err(format("{}: `{}` is not between {} and {}", rule.title, item, rule.lo, rule.hi))
+            }
+            if lo > hi { return wrong(rule, item, "is a range that runs backwards") }
+        }
+        while lo <= hi {
+            set |= (1 as u64) << (lo as u64)
+            lo += step
+        }
+    }
+    return Result.Ok(set)
+}
+
+fn wrong(rule: FieldRule, item: *String, what: str) -> Result<u64, String> {
+    return Result.Err(format("{}: `{}` {}", rule.title, item, what))
+}
+
+/// The number or name in `text`, or -1.
+fn number(text: *String, rule: FieldRule) -> i64 {
+    for i in 0..rule.names.len / 3 {
+        if text.equalsIgnoreCase(rule.names[i * 3..i * 3 + 3]) { return rule.namesFrom + i as i64 }
+    }
+    local n: i64 = -1
+    return toI64(text, &n) ? n : -1
+}

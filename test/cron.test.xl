@@ -1,0 +1,185 @@
+// Unit tests: the format, the next time, time zones and the scheduler.
+from "std" import DateTime, Result, String, Xoshiro256, format, unixSeconds, sysClockSeconds
+from "std" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse
+from "../index" import Cron, Scheduler, parseCron, utc
+
+fn moment(year: i64, month: i32, day: i32, hour: i32, minute: i32, second: i32) -> i64 {
+    return unixSeconds(DateTime { year: year, month: month, day: day, hour: hour, minute: minute, second: second })
+}
+
+/// The next time after `after`, or -1.
+fn next(text: str, after: i64) -> i64 {
+    return parseCron(text).unwrap().next(after).unwrapOr(-1)
+}
+
+fn fields(t: *T) {
+    local start = moment(2026, 12, 25, 10, 30, 15)          // a Friday
+    expectEq(t, next("* * * * *", start), moment(2026, 12, 25, 10, 31, 0))
+    expectEq(t, next("* * * * * *", start), start + 1)
+    expectEq(t, next("*/20 * * * * *", start), start + 5)
+    expectEq(t, next("30 10 * * *", start), moment(2026, 12, 26, 10, 30, 0))
+    expectEq(t, next("5/20 * * * *", start), moment(2026, 12, 25, 10, 45, 0))
+    expectEq(t, next("0 8-18/4,23 * * *", start), moment(2026, 12, 25, 12, 0, 0))
+    expectEq(t, next("0 0 * JAN,mar *", start), moment(2027, 1, 1, 0, 0, 0))
+    expectEq(t, next("0 0 * * mon-WED", start), moment(2026, 12, 28, 0, 0, 0))
+    expectEq(t, next("0 0 * * 7", start), moment(2026, 12, 27, 0, 0, 0))
+    expectEq(t, next("0 0 * * 0", start), moment(2026, 12, 27, 0, 0, 0))
+    expectEq(t, next("0 0 L * *", moment(2028, 2, 1, 0, 0, 0)), moment(2028, 2, 29, 0, 0, 0))
+    expectEq(t, next(" @daily ", start), moment(2026, 12, 26, 0, 0, 0))
+    expectEq(t, next("@hourly", start), moment(2026, 12, 25, 11, 0, 0))
+    expectEq(t, next("@yearly", start), moment(2027, 1, 1, 0, 0, 0))
+}
+
+/// Day and weekday: one is enough when both are given.
+fn dayFields(t: *T) {
+    local start = moment(2026, 12, 25, 0, 0, 0)
+    expectEq(t, next("0 12 28 * TUE", start), moment(2026, 12, 28, 12, 0, 0))
+    expectEq(t, next("0 12 28 * TUE", moment(2026, 12, 28, 12, 0, 0)), moment(2026, 12, 29, 12, 0, 0))
+    expectEq(t, next("0 12 ? * TUE", start), moment(2026, 12, 29, 12, 0, 0))
+}
+
+fn rare(t: *T) {
+    local start = moment(2097, 1, 1, 0, 0, 0)
+    expectEq(t, next("0 0 29 2 *", start), moment(2104, 2, 29, 0, 0, 0))
+    expectEq(t, next("0 0 30 2 *", start), -1)
+    expectEq(t, next("0 0 31 4,6 *", start), -1)
+    expectEq(t, next("59 23 31 12 *", moment(1969, 12, 31, 23, 58, 59)), moment(1969, 12, 31, 23, 59, 0))
+    expectEq(t, next("0 0 * * THU", moment(1969, 12, 20, 5, 0, 0)), moment(1969, 12, 25, 0, 0, 0))
+}
+
+fn refused(t: *T) {
+    for text in ["", "* * * *", "* * * * * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * * 13 *", "* * * * 8", "a * * * *",
+                 "*/0 * * * *", "*/x * * * *", "5-1 * * * *", "1-2-3 * * * *", "1/2/3 * * * *", ", * * * *", "-1 * * * *", "@never"] {
+        expectTrue(t, parseCron(*text).isErr())
+    }
+    expectTrue(t, parseCron("* * * FOO *").unwrapErr().equals("month: `FOO` is not between 1 and 12"))
+}
+
+/// Random expressions against a search minute by minute.
+fn search(t: *T) {
+    local random = Xoshiro256(3)
+    local wrong = 0
+    for i in 0..300 {
+        local text = format("{}/{} {}-{} {} {} {}", random.below(60), random.below(30) + 1, random.below(12), 12 + random.below(12),
+            i % 3 == 0 ? "*" : "1-9/4", i % 5 == 0 ? "*/2" : "*", i % 4 == 0 ? "2,4" : "*")
+        local cron = parseCron(text.asStr()).unwrap()
+        local after = moment(2026, 1, 1, 0, 0, 0) + random.below(300) as i64 * 86400 + random.below(86400) as i64
+        local at = after - after % 60 + 60
+        while !cron.matches(at) { at += 60 }
+        if cron.next(after).unwrapOr(-1) != at { wrong++ }
+    }
+    expectEq(t, wrong, 0)
+}
+
+/// Berlin in 2026: summer time from March 29 01:00 UTC to October 25 01:00 UTC.
+fn berlin(at: i64) -> i64 {
+    return at >= 1774746000 && at < 1792890000 ? 7200 : 3600
+}
+
+fn berlinNext(text: str, after: i64) -> i64 {
+    return parseCron(text).unwrap().next(after, berlin).unwrapOr(-1)
+}
+
+fn zones(t: *T) {
+    expectEq(t, berlinNext("0 9 * * *", moment(2026, 1, 5, 0, 0, 0)), moment(2026, 1, 5, 8, 0, 0))
+    expectEq(t, berlinNext("0 9 * * *", moment(2026, 7, 5, 0, 0, 0)), moment(2026, 7, 5, 7, 0, 0))
+    // The day of a zone, not of UTC.
+    expectEq(t, berlinNext("0 0 1 * *", moment(2026, 7, 31, 12, 0, 0)), moment(2026, 7, 31, 22, 0, 0))
+    // 02:30 does not exist on March 29: 03:30 summer time.
+    expectEq(t, berlinNext("30 2 * * *", moment(2026, 3, 28, 12, 0, 0)), moment(2026, 3, 29, 1, 30, 0))
+    expectEq(t, berlinNext("30 2 * * *", moment(2026, 3, 29, 1, 30, 0)), moment(2026, 3, 30, 0, 30, 0))
+    // 02:30 comes twice on October 25: only the first.
+    expectEq(t, berlinNext("30 2 * * *", moment(2026, 10, 24, 12, 0, 0)), moment(2026, 10, 25, 0, 30, 0))
+    expectEq(t, berlinNext("30 2 * * *", moment(2026, 10, 25, 0, 30, 0)), moment(2026, 10, 26, 1, 30, 0))
+    expectEq(t, berlinNext("30 2 * * *", moment(2026, 10, 25, 1, 10, 0)), moment(2026, 10, 26, 1, 30, 0))
+    // Every 20 minutes goes on through both changes.
+    for start in [moment(2026, 3, 29, 0, 0, 0), moment(2026, 10, 24, 23, 0, 0)] {
+        local at = *start
+        for i in 0..12 {
+            local after = berlinNext("*/20 * * * *", at)
+            expectEq(t, after - at, 1200)
+            at = after
+        }
+    }
+}
+
+global clock: i64 = 0
+fn testClock() -> i64 { return clock }
+
+fn pending(t: *T) {
+    clock = moment(2026, 12, 25, 10, 0, 0)
+    local s = Scheduler()
+    s.now = testClock
+    expectTrue(t, s.runPending().isNone())
+    local hourly = 0
+    local often = 0
+    local id = s.add("0 * * * *", || { hourly++ }).unwrap()
+    s.add("*/10 * * * *", || { often++ })
+    expectTrue(t, s.add("bad", || { often++ }).isErr())
+    expectEq(t, s.runPending().unwrap(), clock + 600)
+    expectEq(t, often, 0)
+    clock += 600
+    expectEq(t, s.runPending().unwrap(), clock + 600)
+    expectEq(t, often, 1)
+    // Hours later every job runs once.
+    clock += 36000
+    s.runPending()
+    expectEq(t, often, 2)
+    expectEq(t, hourly, 1)
+    expectTrue(t, s.remove(id))
+    expectFalse(t, s.remove(id))
+    clock += 36000
+    s.runPending()
+    expectEq(t, often, 3)
+    expectEq(t, hourly, 1)
+}
+
+/// Jobs that add and remove jobs.
+fn changing(t: *T) {
+    clock = 0
+    local s = Scheduler()
+    s.now = testClock
+    local added = 0
+    local own: u64 = 0
+    own = s.add("* * * * *", || {
+        s.remove(own)
+        for i in 0..20 { s.add("* * * * *", || { added++ }) }
+    }).unwrap()
+    clock = 60
+    s.runPending()
+    expectEq(t, added, 0)
+    clock = 120
+    s.runPending()
+    expectEq(t, added, 20)
+}
+
+fn running(t: *T) {
+    local s = Scheduler()
+    local count = 0
+    s.add("* * * * * *", || {
+        count++
+        s.stop()
+    })
+    local start = sysClockSeconds()
+    s.run()
+    expectEq(t, count, 1)
+    expectTrue(t, sysClockSeconds() - start <= 3)
+    s.stop()
+    s.run()             // was told to stop already
+    expectEq(t, count, 1)
+}
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "fields", fields)
+    test(&s, "day and weekday", dayFields)
+    test(&s, "rare and impossible dates", rare)
+    test(&s, "what is refused", refused)
+    test(&s, "against a search", search)
+    test(&s, "time zones", zones)
+    test(&s, "running what is due", pending)
+    test(&s, "jobs that change jobs", changing)
+    test(&s, "running", running)
+    return suiteRun(&s)
+}
