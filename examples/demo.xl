@@ -1,6 +1,6 @@
 // The examples of README.md; test/demo.out holds what this prints.
 from "std" import fromUnixSeconds, println
-from "../index" import parseCron, Scheduler
+from "../src/index" import parseCron, Scheduler
 
 fn show(at: i64) {
     local d = fromUnixSeconds(at)

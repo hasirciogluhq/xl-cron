@@ -1,5 +1,6 @@
 [package]
 name = "xl-cron"
 description = "Cron expressions and a scheduler"
+root = "src"
 
 [dependencies]
