@@ -43,7 +43,8 @@ from "github.com/hasirciogluhq/xl-cron" import Scheduler
 ```
 
 A field is `*` (or `?`), a number, a range `1-5`, a step `*/15` or `8-18/2`, or a list of these with commas. As in crontab, a day and a
-weekday that both have no `*` need only one of them to fit; when either contains `*`, as `*/2` does, both must fit. `@hourly`, `@daily`, `@weekly`, `@monthly` and `@yearly` work too. `add` also takes `@every 5m` (a number and `s`, `m`, `h` or `d`),
+weekday that both have no `*` need only one of them to fit; when either contains `*`, as `*/2` does, both must fit.
+`@hourly`, `@daily`, `@weekly`, `@monthly` and `@yearly` work too. `add` also takes `@every 5m` (a number and `s`, `m`, `h` or `d`),
 which runs the job every period, the first one a period from now.
 
 `parseCron` returns a `Result`; the error says what is wrong, such as ``hour: `24` is not between 0 and 23``.
@@ -66,9 +67,10 @@ workdays.matches(at.unwrap())                   // true
 | `run()` | runs the jobs until `stop()` is called, from a job or another thread, or no job is left |
 | `runPending()` | runs what is due and returns when the next job is, for a program with a loop of its own |
 
-Jobs run one after another in the thread that calls `run`; `add`, `remove` and `stop` may be called from other threads, and `add` wakes a `run` that waits. A job that takes longer than its interval, or whose time passed while the
-machine slept, runs once and not once for every time it missed. A closure reads the variables around it in place, so they must live as
-long as the scheduler. A job may remove itself, add jobs or call `runPending`; it is not run again while it runs.
+Jobs run one after another in the thread that calls `run`; `add`, `remove`, `pause`, `resume` and `stop` may be called from other
+threads, and `add` wakes a `run` that waits. A job that takes longer than its interval, or whose time passed while the machine slept,
+runs once and not once for every time it missed. A closure reads the variables around it in place, so they must live as long as the
+scheduler. A job may remove itself, add jobs or call `runPending`; it is not run again while it runs.
 
 ### Time zones
 

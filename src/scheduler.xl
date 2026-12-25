@@ -147,6 +147,7 @@ export class Scheduler {
             }
         }
         mutexUnlock(&self.lock)
+        if found && !paused { self.poller.notify() }     // a `run` that waits with only paused jobs looks again
         return found
     }
 
@@ -190,12 +191,20 @@ export class Scheduler {
         }
         self.depth--
         local soonest: i64 = -1
+        local paused = false
         mutexLock(&self.lock)
         for job in self.jobs {
-            if job.id != 0 && !job.paused && job.next >= 0 && (soonest < 0 || job.next < soonest) { soonest = job.next }
+            if job.id == 0 { continue }
+            if job.paused {
+                paused = true
+            } else if job.next >= 0 && (soonest < 0 || job.next < soonest) {
+                soonest = job.next
+            }
         }
         mutexUnlock(&self.lock)
-        return soonest >= 0 ? Option.Some(soonest) : Option.None
+        if soonest >= 0 { return Option.Some(soonest) }
+        // A paused job may be resumed at any time: look again in a minute, or sooner when `resume` or `add` wakes `run`.
+        return paused ? Option.Some(now + 60) : Option.None
     }
 
     /// Runs the jobs at their times until `stop` is called or no job is left.
