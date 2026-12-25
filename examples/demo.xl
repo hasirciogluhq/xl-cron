@@ -9,6 +9,8 @@ fn show(at: i64) {
 
 fn istanbul(at: i64) -> i64 { return 3 * 3600 }
 
+fn clock() -> i64 { return 1798156800 }
+
 @entry fn main() -> i32 {
     local start: i64 = 1798156800               // 2026-12-25 00:00:00 UTC
     local workdays = parseCron("30 9 * * MON-FRI").unwrap()
@@ -19,6 +21,14 @@ fn istanbul(at: i64) -> i64 { return 3 * 3600 }
     }
     show(workdays.next(start, istanbul).unwrap())
     println("{}", &parseCron("0 24 * * *").unwrapErr())
+
+    local fixed = Scheduler()
+    fixed.now = clock
+    local every = fixed.add("@every 5m", || { }).unwrap()
+    show(fixed.nextRun(every).unwrap())
+    local paused = fixed.add("0 * * * *", || { }).unwrap()
+    fixed.pause(paused)
+    println("{}", fixed.nextRun(paused).isNone())
 
     local scheduler = Scheduler()
     local count = 0

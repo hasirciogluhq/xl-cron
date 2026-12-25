@@ -274,9 +274,46 @@ fn churn(t: *T) {
     expectEq(t, fired, 150)
 }
 
+/// `@every`, the limit of runs, pausing and the next time of a job.
+fn features(t: *T) {
+    clock = moment(2026, 12, 25, 10, 0, 0)
+    local s = Scheduler()
+    s.now = testClock
+    local every = 0
+    local once = 0
+    local paused = 0
+    expectTrue(t, s.add("@every 5m", || { every++ }).isOk())
+    expectTrue(t, s.add("@every 0m", || { }).isErr())
+    expectTrue(t, s.add("@every 5 minutes", || { }).isErr())
+    local onceId = s.addTimes("*/10 * * * *", 1, || { once++ }).unwrap()
+    expectTrue(t, s.addTimes("* * * * *", 0, || { }).isErr())
+    local pausedId = s.add("* * * * *", || { paused++ }).unwrap()
+    expectEq(t, s.nextRun(onceId).unwrap(), clock + 600)
+    expectTrue(t, s.pause(pausedId))
+    expectTrue(t, s.nextRun(pausedId).isNone())
+    expectFalse(t, s.pause(0))
+    clock += 300
+    s.runPending()
+    expectEq(t, every, 1)
+    expectEq(t, paused, 0)
+    expectEq(t, once, 0)
+    expectTrue(t, s.resume(pausedId))
+    clock += 600
+    s.runPending()
+    expectEq(t, every, 2)
+    expectEq(t, once, 1)
+    expectEq(t, paused, 1)
+    expectTrue(t, s.nextRun(onceId).isNone())
+    clock += 3600
+    s.runPending()
+    expectEq(t, once, 1)
+    expectEq(t, every, 3)
+}
+
 @entry fn main() -> i32 {
     local s = Suite { }
     suiteInit(&s)
+    test(&s, "every, a limit of runs, pausing", features)
     test(&s, "add wakes a waiting run", addWakesRun)
     test(&s, "stop from another thread", stopFromThread)
     test(&s, "add and remove from another thread", churn)

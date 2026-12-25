@@ -43,7 +43,8 @@ from "github.com/hasirciogluhq/xl-cron" import Scheduler
 ```
 
 A field is `*` (or `?`), a number, a range `1-5`, a step `*/15` or `8-18/2`, or a list of these with commas. As in crontab, a day and a
-weekday that both have no `*` need only one of them to fit; when either contains `*`, as `*/2` does, both must fit. `@hourly`, `@daily`, `@weekly`, `@monthly` and `@yearly` work too.
+weekday that both have no `*` need only one of them to fit; when either contains `*`, as `*/2` does, both must fit. `@hourly`, `@daily`, `@weekly`, `@monthly` and `@yearly` work too. `add` also takes `@every 5m` (a number and `s`, `m`, `h` or `d`),
+which runs the job every period, the first one a period from now.
 
 `parseCron` returns a `Result`; the error says what is wrong, such as ``hour: `24` is not between 0 and 23``.
 
@@ -58,7 +59,10 @@ workdays.matches(at.unwrap())                   // true
 | Method | |
 |---|---|
 | `add(expression, f)` | runs a function or closure at these times; `Result<u64, String>` with an id |
+| `addTimes(expression, n, f)` | the same, for `n` runs at most; `addTimes(expression, 1, f)` runs it once |
 | `remove(id)` | takes the job out |
+| `pause(id)`, `resume(id)` | holds a job back and lets it run again, from the next time after now; false when there is no such job |
+| `nextRun(id)` | the next time of a job, `Option<i64>`; `None` when it is paused or done |
 | `run()` | runs the jobs until `stop()` is called, from a job or another thread, or no job is left |
 | `runPending()` | runs what is due and returns when the next job is, for a program with a loop of its own |
 

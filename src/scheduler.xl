@@ -1,13 +1,17 @@
 // Running functions at the times of cron expressions.
 from "std" import Mutex, Option, Result, String, Vec, allocate, free, mutexLock, mutexUnlock, sysClockSeconds
+from "std/str/num" import toI64
 from "std/sys/poll" import Poller
 from "cron" import Cron, Zone, parseCron, utc
 
 /// A job, the type of its closure erased.
 struct Job {
     id: u64                 // 0 once it is removed
-    cron: Cron
+    cron: Cron              // not read by a job with a period
+    period: i64             // seconds, for `@every`; 0 for a cron expression
     next: i64               // Unix seconds; -1 when it never runs again
+    left: i64               // runs still to come; -1 for no limit
+    paused: bool
     held: *void             // the closure, on the heap
     call: fn(*void)
 }
@@ -19,9 +23,40 @@ fn callHeld<F>(held: *void) {
     (*f)()
 }
 
-/// Jobs run one after another in the thread that calls `run` or `runPending`, which is one thread at a time. A job that is still running
-/// when it is due again, or whose time passed while the machine slept, runs once and not once for every time it missed. `add`, `remove`
-/// and `stop` may be called from other threads, and from a job.
+/// When `job` runs after `after`, in Unix seconds; -1 when it never does.
+fn nextAfter(job: *Job, after: i64, zone: Zone) -> i64 {
+    if job.period > 0 { return after + job.period }
+    return job.cron.next(after, zone).unwrapOr(-1)
+}
+
+/// `@every 5m`: the period in seconds, from a number and a unit of `s`, `m`, `h` or `d`. 0 when `text` is not a period.
+fn parseEvery(text: str) -> Result<i64, String> {
+    local parts = String(text).splitAsciiWhitespace()
+    if parts.length() == 0 || !parts.get(0).equals("@every") { return Result.Ok(0) }
+    local bad = String("@every: expected a number and a unit (s, m, h or d), such as `@every 5m`")
+    if parts.length() != 2 { return Result.Err(bad) }
+    local word = parts.get(1)
+    if word.length() < 2 { return Result.Err(bad) }
+    local unit: i64 = 0
+    local last = word.slice(word.length() - 1, 1)
+    if last.equals("s") {
+        unit = 1
+    } else if last.equals("m") {
+        unit = 60
+    } else if last.equals("h") {
+        unit = 3600
+    } else if last.equals("d") {
+        unit = 86400
+    }
+    local digits = word.slice(0, word.length() - 1)
+    local n: i64 = -1
+    if unit == 0 || !toI64(&digits, &n) || n < 1 { return Result.Err(bad) }
+    return Result.Ok(n * unit)
+}
+
+/// Jobs run one after another in the thread that calls `run` or `runPending`, which is one thread at a time. A job that is still running when it is due again, or
+/// whose time passed while the machine slept, runs once and not once for every time it missed. `add`, `remove`, `pause`, `resume` and `stop` may be
+/// called from other threads, and from a job.
 export class Scheduler {
     zone: Zone              // of the expressions; UTC to begin with. Set it before adding jobs
     now: fn() -> i64        // the clock, in Unix seconds; a test can put its own here
@@ -47,18 +82,32 @@ export class Scheduler {
         for job in self.jobs { free(job.held) }
     }
 
-    /// Runs `f`, a function or closure without parameters, at the times of `expression`. The id is for `remove`; the error says what
-    /// is wrong with the expression.
+    /// Runs `f`, a function or closure without parameters, at the times of `expression`, or every period of `@every 5m`. The id is for
+    /// `remove`; the error says what is wrong with the expression.
     fn add<F>(self, expression: str, f: F) -> Result<u64, String> {
-        local cron = parseCron(expression)?
+        return self.schedule(expression, -1, f)
+    }
+
+    /// `add`, for `times` runs at most; the job is taken out after the last one. `addTimes(expression, 1, f)` runs it once.
+    fn addTimes<F>(self, expression: str, times: i64, f: F) -> Result<u64, String> {
+        if times < 1 { return Result.Err(String("addTimes: times must be at least 1")) }
+        return self.schedule(expression, times, f)
+    }
+
+    fn schedule<F>(self, expression: str, times: i64, f: F) -> Result<u64, String> {
+        local period = parseEvery(expression)?
+        local cron = Cron { }
+        if period == 0 { cron = parseCron(expression)? }
         local held = allocate(sizeOf(F) > 0 ? sizeOf(F) : 1, alignOf(F))
         __builtin_write(held as *F, f)
         local call = callHeld<F>
-        local next = cron.next(self.now(), self.zone).unwrapOr(-1)
+        local job = Job { id: 0, cron: cron, period: period, next: 0, left: times, paused: false, held: held, call: call }
+        job.next = nextAfter(&job, self.now(), self.zone)
         mutexLock(&self.lock)
         self.lastId++
-        local id = self.lastId
-        self.jobs.push(Job { id: id, cron: cron, next: next, held: held, call: call })
+        job.id = self.lastId
+        self.jobs.push(job)
+        local id = job.id
         mutexUnlock(&self.lock)
         self.poller.notify()            // a `run` that waits for a later job wakes up and sees this one
         return Result.Ok(id)
@@ -79,6 +128,40 @@ export class Scheduler {
         return found
     }
 
+    /// Stops a job from running until `resume`. Its id stays. False when there is no such job.
+    fn pause(self, id: u64) -> bool { return self.setPaused(id, true) }
+
+    /// Lets a paused job run again, at its next time after now: the times it missed while paused are not run.
+    fn resume(self, id: u64) -> bool { return self.setPaused(id, false) }
+
+    fn setPaused(self, id: u64, paused: bool) -> bool {
+        if id == 0 { return false }
+        local now = self.now()
+        local found = false
+        mutexLock(&self.lock)
+        for job in self.jobs {
+            if job.id == id && !found {
+                found = true
+                job.paused = paused
+                if !paused { job.next = nextAfter(job, now, self.zone) }
+            }
+        }
+        mutexUnlock(&self.lock)
+        return found
+    }
+
+    /// When the job with `id` runs next, in Unix seconds. `None` when there is no such job, it is paused, running or done.
+    fn nextRun(self, id: u64) -> Option<i64> {
+        local at: i64 = -1
+        if id == 0 { return Option.None }
+        mutexLock(&self.lock)
+        for job in self.jobs {
+            if job.id == id && !job.paused && job.next >= 0 && job.next != RUNNING { at = job.next }
+        }
+        mutexUnlock(&self.lock)
+        return at >= 0 ? Option.Some(at) : Option.None
+    }
+
     /// Runs the jobs that are due and returns when the next one is, in Unix seconds, for a program with a loop of its own. `None` when
     /// no job is left.
     fn runPending(self) -> Option<i64> {
@@ -91,12 +174,16 @@ export class Scheduler {
         for i in 0..n {
             mutexLock(&self.lock)
             local job = *self.jobs.get(i)                       // a copy: the list is not touched while the job runs
-            local due = job.id != 0 && job.next >= 0 && job.next <= now
-            if due { self.jobs.get(i).next = RUNNING }          // not due while it runs, so a `runPending` inside does not run it again
+            local due = job.id != 0 && !job.paused && job.next >= 0 && job.next <= now
+            if due {
+                local entry = self.jobs.get(i)
+                entry.next = RUNNING                            // not due while it runs, so a `runPending` inside does not run it again
+                if entry.left == 1 { entry.id = 0 } else if entry.left > 1 { entry.left-- }
+            }
             mutexUnlock(&self.lock)
             if !due { continue }
             job.call(job.held)
-            local after = job.cron.next(self.now(), self.zone).unwrapOr(-1)
+            local after = nextAfter(&job, self.now(), self.zone)
             mutexLock(&self.lock)
             self.jobs.get(i).next = after
             mutexUnlock(&self.lock)
@@ -104,7 +191,9 @@ export class Scheduler {
         self.depth--
         local soonest: i64 = -1
         mutexLock(&self.lock)
-        for job in self.jobs { if job.id != 0 && job.next >= 0 && (soonest < 0 || job.next < soonest) { soonest = job.next } }
+        for job in self.jobs {
+            if job.id != 0 && !job.paused && job.next >= 0 && (soonest < 0 || job.next < soonest) { soonest = job.next }
+        }
         mutexUnlock(&self.lock)
         return soonest >= 0 ? Option.Some(soonest) : Option.None
     }
